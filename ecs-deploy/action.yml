@@ -55,33 +55,41 @@ runs:
     - name: Get current task definition
       id: get-taskdef
       shell: bash
+      env:
+        TASK_DEFINITION: ${{ inputs.task-definition }}
       run: |
-        echo "Fetching current task definition: ${{ inputs.task-definition }}"
+        # The task definition can hold secret values. Keep it in a file and
+        # never print it, put it in a step output, or expand it in a script.
+        set -euo pipefail
+        echo "Fetching current task definition: $TASK_DEFINITION"
 
-        TASK_DEF=$(aws ecs describe-task-definition \
-          --task-definition ${{ inputs.task-definition }} \
+        TASK_DEF_FILE="$(mktemp "$RUNNER_TEMP/ecs-deploy-current.XXXXXX")"
+        aws ecs describe-task-definition \
+          --task-definition "$TASK_DEFINITION" \
           --query 'taskDefinition' \
-          --output json | tr -d '\r')
+          --output json > "$TASK_DEF_FILE"
 
-        echo "task-def<<EOF" >> $GITHUB_OUTPUT
-        echo "$TASK_DEF" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
-
+        echo "file=$TASK_DEF_FILE" >> "$GITHUB_OUTPUT"
         echo "✓ Retrieved task definition"
 
     - name: Update task definition with new image
       id: update-taskdef
       shell: bash
+      env:
+        TASK_DEF_FILE: ${{ steps.get-taskdef.outputs.file }}
+        IMAGE_URI: ${{ inputs.image-uri }}
+        CONTAINER_NAME: ${{ inputs.container-name }}
       run: |
-        echo "Updating task definition with new image: ${{ inputs.image-uri }}"
+        set -euo pipefail
+        echo "Updating task definition with new image: $IMAGE_URI"
 
         # Determine container index to update
-        if [ -n "${{ inputs.container-name }}" ]; then
+        if [ -n "$CONTAINER_NAME" ]; then
           # Find container by name
-          CONTAINER_INDEX=$(echo '${{ steps.get-taskdef.outputs.task-def }}' | \
-            jq '[.containerDefinitions[].name] | index("${{ inputs.container-name }}")')
+          CONTAINER_INDEX=$(jq --arg NAME "$CONTAINER_NAME" \
+            '[.containerDefinitions[].name] | index($NAME)' "$TASK_DEF_FILE")
           if [ "$CONTAINER_INDEX" = "null" ]; then
-            echo "Error: Container '${{ inputs.container-name }}' not found in task definition"
+            echo "Error: Container '$CONTAINER_NAME' not found in task definition"
             exit 1
           fi
         else
@@ -90,9 +98,9 @@ runs:
         fi
 
         # Update image and clean unnecessary fields
-        NEW_TASK_DEF=$(echo '${{ steps.get-taskdef.outputs.task-def }}' | \
-          jq --arg IMAGE "${{ inputs.image-uri }}" \
-             --argjson IDX "$CONTAINER_INDEX" \
+        NEW_TASK_DEF_FILE="$(mktemp "$RUNNER_TEMP/ecs-deploy-new.XXXXXX")"
+        jq --arg IMAGE "$IMAGE_URI" \
+           --argjson IDX "$CONTAINER_INDEX" \
           '.containerDefinitions[$IDX].image = $IMAGE |
            del(.taskDefinitionArn) |
            del(.revision) |
@@ -100,27 +108,35 @@ runs:
            del(.requiresAttributes) |
            del(.compatibilities) |
            del(.registeredAt) |
-           del(.registeredBy)')
+           del(.registeredBy)' "$TASK_DEF_FILE" > "$NEW_TASK_DEF_FILE"
 
-        echo "new-task-def<<EOF" >> $GITHUB_OUTPUT
-        echo "$NEW_TASK_DEF" >> $GITHUB_OUTPUT
-        echo "EOF" >> $GITHUB_OUTPUT
-
+        echo "file=$NEW_TASK_DEF_FILE" >> "$GITHUB_OUTPUT"
         echo "✓ Task definition updated"
 
     - name: Register new task definition
       id: register
       shell: bash
+      env:
+        NEW_TASK_DEF_FILE: ${{ steps.update-taskdef.outputs.file }}
       run: |
+        set -euo pipefail
         echo "Registering new task definition..."
 
         NEW_TASK_DEF_ARN=$(aws ecs register-task-definition \
-          --cli-input-json '${{ steps.update-taskdef.outputs.new-task-def }}' \
+          --cli-input-json "file://$NEW_TASK_DEF_FILE" \
           --query 'taskDefinition.taskDefinitionArn' \
           --output text)
 
-        echo "task-definition-arn=$NEW_TASK_DEF_ARN" >> $GITHUB_OUTPUT
+        echo "task-definition-arn=$NEW_TASK_DEF_ARN" >> "$GITHUB_OUTPUT"
         echo "✓ Registered task definition: $NEW_TASK_DEF_ARN"
+
+    - name: Remove task definition files
+      if: always()
+      shell: bash
+      env:
+        TASK_DEF_FILE: ${{ steps.get-taskdef.outputs.file }}
+        NEW_TASK_DEF_FILE: ${{ steps.update-taskdef.outputs.file }}
+      run: rm -f -- "$TASK_DEF_FILE" "$NEW_TASK_DEF_FILE"
 
     - name: Update ECS service
       id: deploy
